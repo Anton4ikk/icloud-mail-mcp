@@ -85,7 +85,14 @@ class Conn {
     }
     return out;
   }
-  async write(b) { await withTimeout(this.writer.write(typeof b === "string" ? enc.encode(b) : b)); }
+  async write(b) {
+    const bytes = typeof b === "string" ? enc.encode(b) : b;
+    const STEP = 65536;
+    if (bytes.length <= STEP) { await withTimeout(this.writer.write(bytes)); return; }
+    for (let off = 0; off < bytes.length; off += STEP) {
+      await withTimeout(this.writer.write(bytes.subarray(off, Math.min(off + STEP, bytes.length))));
+    }
+  }
   async readResponse() {
     const segs = [];
     for (;;) { const line = await this.readLine(); const m = /\{(\d+)\+?\}$/.exec(line); segs.push(line); if (!m) return segs; segs.push(await this.readN(+m[1])); }
@@ -574,6 +581,40 @@ function recipients(...fields) {
   for (const f of fields) if (f) for (const a of splitAddrs(f)) { const m = /<([^>]+)>/.exec(a); const e = (m ? m[1] : a).trim().replace(/^"|"$/g, ""); if (/^[^\s@]+@[^\s@]+$/.test(e)) out.push(e); }
   return out;
 }
+function uniqueRecipients(...fields) {
+  const seen = new Set(), out = [];
+  for (const r of recipients(...fields)) {
+    const k = r.toLowerCase();
+    if (!seen.has(k)) { seen.add(k); out.push(r); }
+  }
+  return out;
+}
+function extractHeaderSection(rawBytes) {
+  for (let i = 0; i < rawBytes.length; i++) {
+    if (rawBytes[i] === 13 && i + 3 < rawBytes.length && rawBytes[i + 1] === 10 && rawBytes[i + 2] === 13 && rawBytes[i + 3] === 10)
+      return latin1(rawBytes.subarray(0, i));
+    if (rawBytes[i] === 10 && i + 1 < rawBytes.length && rawBytes[i + 1] === 10)
+      return latin1(rawBytes.subarray(0, i));
+  }
+  return latin1(rawBytes.subarray(0, Math.min(rawBytes.length, 65536)));
+}
+const DOT_BYTE = new Uint8Array([46]);
+const CRLF_BYTES = new Uint8Array([13, 10]);
+function smtpDotStuffChunks(rawBytes) {
+  const chunks = [];
+  let start = 0;
+  for (let i = 0; i < rawBytes.length; i++) {
+    if (rawBytes[i] === 46 && (i === 0 || rawBytes[i - 1] === 10)) {
+      if (i > start) chunks.push(rawBytes.subarray(start, i));
+      chunks.push(DOT_BYTE);
+      start = i;
+    }
+  }
+  if (start < rawBytes.length) chunks.push(rawBytes.subarray(start));
+  if (rawBytes.length === 0 || rawBytes[rawBytes.length - 1] !== 10) chunks.push(CRLF_BYTES);
+  else if (rawBytes.length === 1 || rawBytes[rawBytes.length - 2] !== 13) chunks.push(CRLF_BYTES);
+  return chunks;
+}
 function formatRfc2822Date(d = new Date(), timeZone = "UTC") {
   let fmt;
   try {
@@ -664,7 +705,7 @@ async function smtpReply(c) {
   return { code, text: text.join(" ") };
 }
 async function smtpExpect(c, codes, what) { const r = await smtpReply(c); if (!codes.includes(r.code)) throw new MailError("SMTP " + what + " failed: " + r.code + " " + r.text.slice(0, 200)); return r; }
-async function smtpSend(env, rcpts, msg) {
+async function smtpSend(env, rcpts, msg, opts = {}) {
   const cfg = getConfig(env);
   const pw = await getPw(env);
   let sock = connect({ hostname: SMTP_HOST, port: SMTP_PORT }, { secureTransport: "starttls", allowHalfOpen: false });
@@ -681,6 +722,11 @@ async function smtpSend(env, rcpts, msg) {
     await c.write("MAIL FROM:<" + cfg.email + ">\r\n"); await smtpExpect(c, [250], "MAIL FROM");
     const refused = {}; let okCount = 0;
     for (const r of rcpts) { await c.write("RCPT TO:<" + r + ">\r\n"); const rr = await smtpReply(c); if (rr.code === 250 || rr.code === 251) okCount++; else refused[r] = rr.code + " " + rr.text.slice(0, 200); }
+    if (opts.strictRecipients && Object.keys(refused).length) {
+      try { await c.write("RSET\r\n"); await withTimeout(smtpReply(c), 3000); } catch {}
+      try { await c.write("QUIT\r\n"); await withTimeout(smtpReply(c), 3000); } catch {}
+      throw new MailError("SMTP send failed: recipient refused " + JSON.stringify(refused));
+    }
     if (!okCount) throw new MailError("SMTP send failed: all recipients refused " + JSON.stringify(refused));
     await c.write("DATA\r\n"); await smtpExpect(c, [354], "DATA");
     for (const ch of msg.chunks) await c.write(ch);
@@ -699,6 +745,87 @@ async function toolSend(env, a) {
     let sentUid = null, sentErr = null;
     try { sentUid = await append(conn, special(await listFolders(conn), "\\Sent", "Sent Messages"), msg, "(\\Seen)"); } catch (e) { sentErr = e.message; }
     const out = { status: "sent", message_id: msg.messageId, subject: msg.subject, to: a.to, cc: a.cc ?? null, refused, sent_copy_uid: sentUid, attachments: msg.n_att };
+    if (sentErr) out.sent_copy_error = sentErr;
+    return out;
+  });
+}
+async function toolSendDraft(env, a) {
+  const uidStr = String(a.uid ?? "").trim();
+  if (!/^\d+$/.test(uidStr) || parseInt(uidStr, 10) <= 0) throw new MailError("uid must be a positive integer");
+  const uid = String(parseInt(uidStr, 10));
+  return withImap(env, async conn => {
+    const folders = await listFolders(conn);
+    const draftsRaw = special(folders, "\\Drafts", "Drafts");
+    const draftsName = mutf7Decode(draftsRaw);
+    await selectFolder(conn, draftsRaw, true);
+    const o = (await uidFetch(conn, [uid], "(UID BODYSTRUCTURE BODY.PEEK[])")).get(uid);
+    if (!o) throw new MailError("UID " + uid + " is not in '" + draftsName + "'; nothing sent (send_draft only works on Drafts)");
+    const rawVal = getKey(o, "BODY[]", true);
+    const rawBytes = rawVal instanceof Uint8Array ? rawVal : (rawVal != null ? toBytes(rawVal) : new Uint8Array(0));
+    if (!rawBytes.length) throw new MailError("Draft UID " + uid + " in '" + draftsName + "' is empty; nothing sent");
+
+    const H = parseHeaderBlock(extractHeaderSection(rawBytes));
+    const toHeader = (H.to || []).map(decodeWords).join(", ");
+    const ccHeader = (H.cc || []).map(decodeWords).join(", ");
+    const bccHeader = (H.bcc || []).map(decodeWords).join(", ");
+    const rcpts = uniqueRecipients(toHeader, ccHeader, bccHeader);
+    if (!rcpts.length) throw new MailError("Draft UID " + uid + " has no valid recipients in To/Cc/Bcc; nothing sent");
+
+    const messageId = hv(H, "Message-ID") || null;
+    const subject = hv(H, "Subject");
+    let attCount = 0;
+    if (Array.isArray(o.BODYSTRUCTURE)) {
+      const parsed = { texts: [], attachments: [] };
+      walkBS(o.BODYSTRUCTURE, "", parsed);
+      attCount = parsed.attachments.length;
+    }
+
+    const sentRaw = special(folders, "\\Sent", "Sent Messages");
+    if (messageId && isAscii(messageId)) {
+      try {
+        await selectFolder(conn, sentRaw, true);
+        const dupUids = await uidSearch(conn, [["HEADER Message-ID", messageId]]);
+        if (dupUids.length) {
+          throw new MailError("Draft UID " + uid + " appears to have already been sent: '" + mutf7Decode(sentRaw) + "' already contains Message-ID " + messageId + " (UID " + dupUids.join(", ") + "); refusing to send twice");
+        }
+      } catch (e) {
+        if (e instanceof MailError && /already been sent/.test(e.message)) throw e;
+      }
+    }
+
+    const smtpChunks = smtpDotStuffChunks(rawBytes);
+    const refused = await smtpSend(env, rcpts, { chunks: smtpChunks, total: rawBytes.length }, { strictRecipients: true });
+
+    let sentUid = null, sentErr = null;
+    try {
+      sentUid = await append(conn, sentRaw, rawBytes, "(\\Seen)");
+    } catch (e) {
+      sentErr = e.message;
+    }
+
+    let draftRemains = true;
+    try {
+      await selectFolder(conn, draftsRaw, true);
+      const chk = await conn.cmd(["UID SEARCH UID " + uid]);
+      draftRemains = chk.untagged.some(s => /^\* SEARCH\b/i.test(s[0]) && s[0].slice(8).trim().split(/\s+/).includes(uid));
+    } catch {}
+
+    const out = {
+      status: "sent",
+      draft_folder: draftsName,
+      draft_uid: +uid,
+      draft_remains: draftRemains,
+      message_id: messageId,
+      subject,
+      to: toHeader || null,
+      cc: ccHeader || null,
+      bcc: bccHeader || null,
+      recipients: rcpts,
+      refused,
+      sent_copy_uid: sentUid,
+      attachments: attCount,
+      bytes_sent: rawBytes.length,
+    };
     if (sentErr) out.sent_copy_error = sentErr;
     return out;
   });
@@ -739,9 +866,10 @@ const TOOLS = [
   { name: "get_thread", description: "Return the conversation containing this message across INBOX, Sent Messages and the given folder, oldest first. Matches via Message-ID/In-Reply-To/References; falls back to normalized subject when nothing links (or always, if include_subject_matches).", inputSchema: { type: "object", properties: { folder: S("string"), uid: S("integer"), max_chars_per_message: { type: "integer", default: 4000 }, include_subject_matches: { type: "boolean", default: false } }, required: ["folder", "uid"] }, run: toolGetThread },
   { name: "create_draft", description: "Save a draft (plain text) into Drafts; nothing is sent. For a reply pass in_reply_to_folder + in_reply_to_uid to set In-Reply-To/References (empty subject => 'Re: <original>'). attachments = optional list of {filename, content_base64, content_type?}; up to 20 MB decoded in total.", inputSchema: { type: "object", properties: MAIL_PROPS, required: ["to", "subject", "body"] }, run: toolCreateDraft },
   { name: "send_message", description: "Send an email from the configured iCloud Mail account via iCloud SMTP, then save a copy to Sent Messages (returns sent_copy_uid). Only call this after the user has explicitly approved the exact recipients, subject, body text, and attachments. If not explicitly approved, use create_draft instead. For replies pass in_reply_to_folder + in_reply_to_uid. attachments = optional list of {filename, content_base64, content_type?}; up to 20 MB decoded in total.", inputSchema: { type: "object", properties: MAIL_PROPS, required: ["to", "subject", "body"] }, run: toolSend },
+  { name: "send_draft", description: "Send an existing draft from the Drafts folder by IMAP UID exactly as stored (preserving subject, body, headers, and all attachments byte-for-byte) via iCloud SMTP to the recipients in its To, Cc, and Bcc headers, then save a copy to Sent Messages (returns sent_copy_uid). Only call this after the user has explicitly approved sending that exact draft. Refuses any UID not in Drafts, refuses duplicate sends when the draft's Message-ID is already in Sent Messages, fails if SMTP refuses any recipient, and does not automatically delete the draft (reports draft_remains).", inputSchema: { type: "object", properties: { uid: S("integer", "IMAP UID of the saved draft in the Drafts folder") }, required: ["uid"] }, run: toolSendDraft },
   { name: "delete_draft", description: "Permanently delete ONE message from the Drafts folder by UID (flag \\Deleted + UID EXPUNGE of that UID only). Refuses if the UID is not in Drafts. Cannot touch any other folder.", inputSchema: { type: "object", properties: { uid: S("integer") }, required: ["uid"] }, run: toolDeleteDraft },
 ];
-const INSTRUCTIONS = "iCloud Mail MCP server. Reads never mark messages as read. Never call send_message unless the user explicitly approved the exact final text and recipients.";
+const INSTRUCTIONS = "iCloud Mail MCP server. Reads never mark messages as read. Never call send_message or send_draft unless the user explicitly approved the exact final text, attachments, and recipients.";
 const VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 async function handleRpc(m, env) {
@@ -799,4 +927,4 @@ export default {
   },
 };
 
-export { buildMessage, parseSegs, walkBS, mimeWalk, decodeWords, mutf7Decode, mutf7Encode, encodeText, qpEncode, handleRpc, formatRfc2822Date, getConfig, getPw };
+export { buildMessage, parseSegs, walkBS, mimeWalk, decodeWords, mutf7Decode, mutf7Encode, encodeText, qpEncode, handleRpc, formatRfc2822Date, getConfig, getPw, uniqueRecipients, extractHeaderSection, smtpDotStuffChunks };

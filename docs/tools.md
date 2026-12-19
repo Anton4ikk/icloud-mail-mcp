@@ -1,6 +1,6 @@
 # Tool Reference
 
-iCloud Mail MCP exposes 7 tools over Streamable HTTP (`POST /mcp`). Both the Cloudflare Worker and the Python server implement the same tool names, parameters, and response shapes.
+iCloud Mail MCP exposes 8 tools over Streamable HTTP (`POST /mcp`). Both the Cloudflare Worker and the Python server implement the same tool names, parameters, and response shapes.
 
 ---
 
@@ -148,3 +148,21 @@ Send an email via `smtp.mail.me.com:587` (STARTTLS) and append a copy to `Sent M
 | `attachments` | Attachment[] | No | `null` | Optional list of `{ filename, content_base64, content_type? }`, up to 20 MB decoded total |
 
 * **Returns:** `{ status: "sent", message_id, subject, to, cc, refused, sent_copy_uid, attachments }`.
+
+---
+
+### `send_draft`
+
+Send an existing draft from the `Drafts` folder by IMAP UID exactly as stored (preserving subject, body, headers, and every attachment byte-for-byte) via `smtp.mail.me.com:587` (STARTTLS) to the recipients in its `To`, `Cc`, and `Bcc` headers, then append a copy to `Sent Messages`.
+
+* Only call this after the user has explicitly approved sending that exact draft.
+* Refuses any UID that is not in `Drafts` and cannot read or send messages from any other folder.
+* Refuses to send twice if `Sent Messages` already contains a message with the same `Message-ID`.
+* Fails without sending if SMTP refuses any recipient.
+* Does not automatically delete the draft; reports `draft_remains`.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `uid` | integer | Yes | IMAP UID of the saved draft inside `Drafts` |
+
+* **Returns:** `{ status: "sent", draft_folder, draft_uid, draft_remains, message_id, subject, to, cc, bcc, recipients, refused, sent_copy_uid, attachments, bytes_sent }`.
