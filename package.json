@@ -1,0 +1,33 @@
+{
+  "name": "icloud-mail-mcp",
+  "version": "1.0.0",
+  "description": "Self-hosted MCP server for iCloud Mail over standard IMAP and SMTP (Cloudflare Workers with zero dependencies, or Local / Linux VPS Python)",
+  "type": "module",
+  "scripts": {
+    "encrypt-password": "node scripts/encrypt-password.mjs",
+    "deploy": "npx wrangler deploy",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "icloud",
+    "icloud-mail",
+    "imap",
+    "smtp",
+    "cloudflare-workers",
+    "email"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Anton4ikk/icloud-mail-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Anton4ikk/icloud-mail-mcp/issues"
+  },
+  "homepage": "https://github.com/Anton4ikk/icloud-mail-mcp#readme"
+}
