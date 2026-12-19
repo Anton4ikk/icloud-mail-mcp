@@ -1,6 +1,6 @@
 # iCloud Mail MCP
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Tools: 7](https://img.shields.io/badge/tools-7-informational.svg)](docs/tools.md)
 [![Worker Dependencies: 0](https://img.shields.io/badge/worker%20dependencies-0-success.svg)](#why-icloud-mail-mcp)
 [![Transport: Streamable HTTP](https://img.shields.io/badge/transport-Streamable%20HTTP-lightgrey.svg)](INSTALL.md)
@@ -124,4 +124,4 @@ python3 python/test_server.py
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [GNU Affero General Public License v3.0](LICENSE), copyright (c) 2026 Anton Bazhenov.
