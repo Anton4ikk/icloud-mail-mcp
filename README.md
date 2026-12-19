@@ -1,7 +1,7 @@
 # iCloud Mail MCP
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
-[![Tools: 7](https://img.shields.io/badge/tools-7-informational.svg)](docs/tools.md)
+[![Tools: 8](https://img.shields.io/badge/tools-8-informational.svg)](docs/tools.md)
 [![Worker Dependencies: 0](https://img.shields.io/badge/worker%20dependencies-0-success.svg)](#why-icloud-mail-mcp)
 [![Transport: Streamable HTTP](https://img.shields.io/badge/transport-Streamable%20HTTP-lightgrey.svg)](INSTALL.md)
 
@@ -23,7 +23,7 @@ iCloud Mail MCP is a self-hosted [Model Context Protocol (MCP)](https://modelcon
 
 ## Choose how to run it
 
-Both deployment modes expose the same 7 tools over MCP Streamable HTTP (`POST /mcp`).
+Both deployment modes expose the same 8 tools over MCP Streamable HTTP (`POST /mcp`).
 
 | Mode | Entry point | Runtime | Best for | Setup guide |
 | --- | --- | --- | --- | --- |
@@ -76,7 +76,7 @@ The Python server listens on `http://127.0.0.1:8765/mcp` by default. Put it behi
 
 ---
 
-## What your assistant can do (7 tools)
+## What your assistant can do (8 tools)
 
 | Tool | Access | Description |
 | --- | --- | --- |
@@ -87,6 +87,7 @@ The Python server listens on `http://127.0.0.1:8765/mcp` by default. Put it behi
 | `create_draft` | Write (Drafts) | Save a plain-text draft (with optional reply headers and attachments up to 20 MB) to `Drafts` without sending |
 | `delete_draft` | Write (Drafts) | Permanently delete a single message by UID from `Drafts` only; refuses any UID outside `Drafts` |
 | `send_message` | Write (SMTP + Sent) | Send an email via `smtp.mail.me.com:587` (STARTTLS) and append a copy to `Sent Messages` |
+| `send_draft` | Write (SMTP + Sent) | Send an existing draft from `Drafts` by UID unchanged byte-for-byte (with all attachments) and append a copy to `Sent Messages` |
 
 See [docs/tools.md](docs/tools.md) for full parameter schemas, defaults, and examples.
 
@@ -106,7 +107,7 @@ See [docs/tools.md](docs/tools.md) for full parameter schemas, defaults, and exa
 * [Installation guide](INSTALL.md): Apple App-Specific Password setup, deployment walkthroughs, and MCP client config
 * [Cloudflare Workers guide](docs/cloudflare-workers.md): Wrangler deployment, secret encryption, rotation, and verification
 * [Local / Linux VPS Python guide](docs/local-python.md): Virtualenv setup, `systemd` service, and Caddy or Nginx reverse proxy
-* [Tool reference](docs/tools.md): Parameters, return shapes, and JSON-RPC examples for all 7 tools
+* [Tool reference](docs/tools.md): Parameters, return shapes, and JSON-RPC examples for all 8 tools
 
 ---
 

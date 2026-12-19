@@ -654,16 +654,30 @@ def _reply_meta(conn, folder, uid):
     return {"subject": hdr(m, "Subject"), "message_id": hdr(m, "Message-ID"), "references": hdr(m, "References")}
 
 
-def _append(conn, raw, msg, flags):
-    typ, data = conn.append(q(raw), flags, imaplib.Time2Internaldate(time.time()), msg.as_bytes(policy=email.policy.SMTP))
+def _append_bytes(conn, raw, raw_bytes: bytes, flags: str):
+    typ, data = conn.append(q(raw), flags, imaplib.Time2Internaldate(time.time()), raw_bytes)
     if typ != "OK":
         raise MailError(f"APPEND to {mutf7_decode(raw)!r} failed: {data}")
     m = re.search(rb"APPENDUID \d+ (\d+)", b" ".join(x for x in data if isinstance(x, bytes)))
     return int(m.group(1)) if m else None
 
 
+def _append(conn, raw, msg, flags):
+    return _append_bytes(conn, raw, msg.as_bytes(policy=email.policy.SMTP), flags)
+
+
 def _recipients(*fields):
     return [a for _, a in getaddresses([f for f in fields if f]) if a]
+
+
+def _unique_recipients(*fields):
+    seen, out = set(), []
+    for addr in _recipients(*fields):
+        key = addr.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(addr)
+    return out
 
 
 @with_imap
@@ -706,6 +720,128 @@ def _send(conn, to, subject, body, cc, rf, ru, attachments=None):
     out = {"status": "sent", "message_id": msg["Message-ID"], "subject": msg["Subject"],
            "to": to, "cc": cc, "refused": {k: str(v) for k, v in (refused or {}).items()},
            "sent_copy_uid": sent_uid, "attachments": len(attachments or [])}
+    if sent_err:
+        out["sent_copy_error"] = sent_err
+    return out
+
+
+@with_imap
+def _send_draft(conn, uid):
+    try:
+        uid_int = int(uid)
+    except (TypeError, ValueError):
+        raise MailError("uid must be a positive integer") from None
+    if uid_int <= 0:
+        raise MailError("uid must be a positive integer")
+    uid_s = str(uid_int)
+    folders = _list(conn)
+    drafts_raw = _special(folders, "\\Drafts", "Drafts")
+    drafts_name = mutf7_decode(drafts_raw)
+    select_ro(conn, drafts_raw)
+    got = fetch(conn, [uid_s], "(UID BODY.PEEK[])")
+    if uid_s not in got:
+        raise MailError(f"UID {uid_s} is not in {drafts_name!r}; nothing sent (send_draft only works on Drafts)")
+    raw_bytes = got[uid_s][1]
+    if not raw_bytes:
+        raise MailError(f"Draft UID {uid_s} in {drafts_name!r} is empty; nothing sent")
+
+    parsed = email.message_from_bytes(raw_bytes, policy=email.policy.default)
+    to_hdr = ", ".join(str(v) for v in (parsed.get_all("To") or []) if v).strip()
+    cc_hdr = ", ".join(str(v) for v in (parsed.get_all("Cc") or []) if v).strip()
+    bcc_hdr = ", ".join(str(v) for v in (parsed.get_all("Bcc") or []) if v).strip()
+    rcpts = _unique_recipients(to_hdr, cc_hdr, bcc_hdr)
+    if not rcpts:
+        raise MailError(f"Draft UID {uid_s} has no valid recipients in To/Cc/Bcc; nothing sent")
+
+    message_id = (parsed.get("Message-ID") or "").strip() or None
+    subject = hdr(parsed, "Subject")
+    att_count = sum(
+        1 for part in parsed.walk()
+        if not part.is_multipart() and (
+            part.get_content_disposition() == "attachment"
+            or (part.get_filename() and part.get_content_type() not in ("text/plain", "text/html"))
+        )
+    )
+
+    sent_raw = _special(folders, "\\Sent", "Sent Messages")
+    if message_id and message_id.isascii():
+        try:
+            select_ro(conn, sent_raw)
+            typ, data = conn.uid("SEARCH", f'HEADER Message-ID {q(message_id)}')
+            if typ == "OK":
+                dup_uids = (data[0] or b"").decode().split()
+                if dup_uids:
+                    raise MailError(
+                        f"Draft UID {uid_s} appears to have already been sent: "
+                        f"{mutf7_decode(sent_raw)!r} already contains Message-ID {message_id} "
+                        f"(UID {', '.join(dup_uids)}); refusing to send twice"
+                    )
+        except MailError:
+            raise
+        except Exception:
+            pass
+
+    pw = get_app_password()
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=TIMEOUT) as s:
+            s.ehlo(); s.starttls(context=ssl.create_default_context()); s.ehlo()
+            s.login(ACCOUNT, pw)
+            code, resp = s.mail(ACCOUNT)
+            if code != 250:
+                raise MailError(f"SMTP MAIL FROM failed: {code} {resp.decode('utf-8', 'replace')[:200]}")
+            refused = {}
+            for r in rcpts:
+                code, resp = s.rcpt(r)
+                if code not in (250, 251):
+                    refused[r] = f"{code} {resp.decode('utf-8', 'replace')[:200]}"
+            if refused:
+                try:
+                    s.rset()
+                except Exception:
+                    pass
+                raise MailError(f"SMTP send failed: recipient refused {json.dumps(refused)}")
+            code, resp = s.data(raw_bytes)
+            if code != 250:
+                raise MailError(f"SMTP message failed: {code} {resp.decode('utf-8', 'replace')[:200]}")
+    except MailError:
+        raise
+    except smtplib.SMTPAuthenticationError as e:
+        raise MailError(f"SMTP authentication failed: {e.smtp_code}") from None
+    except (smtplib.SMTPException, OSError) as e:
+        raise MailError(f"SMTP send failed: {e}") from None
+
+    sent_uid, sent_err = None, None
+    try:
+        sent_uid = _append_bytes(conn, sent_raw, raw_bytes, r"(\Seen)")
+    except Exception as e:
+        sent_err = str(e)
+
+    draft_remains = True
+    try:
+        select_ro(conn, drafts_raw)
+        typ, data = conn.uid("SEARCH", "UID " + uid_s)
+        if typ == "OK":
+            draft_remains = uid_s in (data[0] or b"").decode().split()
+    except Exception:
+        pass
+
+    log.info("send_draft ok uid=%s recipients=%d attachments=%d bytes=%d", uid_s, len(rcpts), att_count, len(raw_bytes))
+    out = {
+        "status": "sent",
+        "draft_folder": drafts_name,
+        "draft_uid": uid_int,
+        "draft_remains": draft_remains,
+        "message_id": message_id,
+        "subject": subject,
+        "to": to_hdr or None,
+        "cc": cc_hdr or None,
+        "bcc": bcc_hdr or None,
+        "recipients": rcpts,
+        "refused": {},
+        "sent_copy_uid": sent_uid,
+        "attachments": att_count,
+        "bytes_sent": len(raw_bytes),
+    }
     if sent_err:
         out["sent_copy_error"] = sent_err
     return out
@@ -760,7 +896,7 @@ class Attachment(BaseModel):
 mcp = FastMCP(
     "icloud-mail",
     instructions="iCloud Mail MCP server. Reads never mark messages as read. "
-                 "Never call send_message unless the user explicitly approved the exact final text and recipients.",
+                 "Never call send_message or send_draft unless the user explicitly approved the exact final text, attachments, and recipients.",
     host=BIND_HOST, port=BIND_PORT, streamable_http_path="/mcp",
     max_request_body_size=MAX_REQUEST_BODY,
     stateless_http=True, json_response=True,
@@ -836,6 +972,16 @@ async def send_message(to: str, subject: str, body: str, cc: Optional[str] = Non
     in total."""
     return await run(_send, to, subject, body, cc, in_reply_to_folder, in_reply_to_uid,
                      [a.model_dump() for a in attachments or []])
+
+
+@mcp.tool()
+async def send_draft(uid: int) -> dict:
+    """Send an existing draft from the Drafts folder by IMAP UID exactly as stored (preserving subject, body, headers,
+    and all attachments byte-for-byte) via iCloud SMTP to the recipients in its To, Cc, and Bcc headers, then save a
+    copy to Sent Messages (returns sent_copy_uid). ONLY call this after the user has explicitly approved sending that
+    exact draft. Refuses any UID not in Drafts, refuses duplicate sends when the draft's Message-ID is already in Sent
+    Messages, fails if SMTP refuses any recipient, and does not automatically delete the draft (reports draft_remains)."""
+    return await run(_send_draft, uid)
 
 
 @mcp.tool()

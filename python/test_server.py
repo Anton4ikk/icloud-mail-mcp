@@ -10,7 +10,7 @@ SERVER_PATH = Path(__file__).resolve().parent / "server.py"
 # 1. Always verify syntax compiles cleanly
 py_compile.compile(str(SERVER_PATH), doraise=True)
 
-# 2. Verify all 7 MCP tool functions exist in server.py
+# 2. Verify all 8 MCP tool functions exist in server.py
 tree = ast.parse(SERVER_PATH.read_text(encoding="utf-8"))
 expected_tools = {
     "list_folders",
@@ -19,6 +19,7 @@ expected_tools = {
     "get_thread",
     "create_draft",
     "send_message",
+    "send_draft",
     "delete_draft",
 }
 found_funcs = {
