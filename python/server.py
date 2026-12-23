@@ -886,6 +886,79 @@ def _delete_draft(conn, uid):
     return {"status": "deleted" if gone else "flagged_deleted", "folder": mutf7_decode(raw), "uid": int(uid), "method": method}
 
 
+def _move_message(conn, folder, uid, to_folder):
+    uid = str(int(uid))
+    if int(uid) < 1:
+        raise MailError("uid must be a positive integer")
+    folders = _list(conn)
+    src = resolve_folder(conn, folder, folders)
+    dst = resolve_folder(conn, to_folder, folders)
+    src_name, dst_name = mutf7_decode(src), mutf7_decode(dst)
+    if src == dst:
+        raise MailError(f"Message is already in {dst_name!r}; nothing moved")
+    dst_info = next((f for f in folders if f["raw"] == dst), None)
+    if dst_info is None:
+        raise MailError(f"Folder not found: {to_folder!r}. Use list_folders to see names.")
+    if not dst_info["selectable"]:
+        raise MailError(f"{dst_name!r} cannot hold messages; nothing moved")
+
+    typ, data = conn.select(q(src))  # read-write
+    if typ != "OK":
+        raise MailError(f"Cannot open folder {src_name!r}: {data}")
+    typ, data = conn.uid("SEARCH", "UID " + uid)
+    if typ != "OK" or uid not in (data[0] or b"").decode().split():
+        raise MailError(f"Message UID {uid} not found in {src_name!r}; nothing moved")
+
+    try:
+        typ, cdata = conn.capability()
+        caps = " ".join(x.decode() if isinstance(x, bytes) else str(x) for x in (cdata or []))
+    except Exception:
+        caps = " ".join(getattr(conn, "capabilities", ()) or ())
+    caps = caps.upper().split()
+    if "MOVE" in caps:
+        typ, data = conn.uid("MOVE", uid, q(dst))
+        if typ != "OK":
+            raise MailError(f"UID MOVE to {dst_name!r} failed: {data}")
+        method = "UID MOVE"
+    elif "UIDPLUS" in caps:
+        typ, data = conn.uid("COPY", uid, q(dst))
+        if typ != "OK":
+            raise MailError(f"UID COPY to {dst_name!r} failed: {data}")
+        typ, sdata = conn.uid("STORE", uid, "+FLAGS.SILENT", r"(\Deleted)")
+        if typ != "OK":
+            raise MailError(f"Copied to {dst_name!r} but could not flag UID {uid} in {src_name!r}: {sdata}; the message is now in both folders")
+        typ, edata = conn.uid("EXPUNGE", uid)
+        if typ != "OK":
+            raise MailError(f"Copied to {dst_name!r} but UID EXPUNGE failed: {edata}; the message is flagged deleted in {src_name!r}")
+        method = "UID COPY + UID EXPUNGE"
+    else:
+        raise MailError("Server supports neither MOVE nor UIDPLUS; refusing to move without a way to remove only this message")
+
+    new_uid = None
+    texts = [x.decode("utf-8", "replace") if isinstance(x, bytes) else str(x) for x in (data or []) if x is not None]
+    for resp in ("COPYUID", "OK"):
+        try:
+            texts += [x.decode("utf-8", "replace") if isinstance(x, bytes) else str(x)
+                      for x in (conn.untagged_responses.get(resp) or []) if x is not None]
+        except Exception:
+            pass
+    for t in texts:
+        m = re.search(r"(?:\[)?COPYUID \d+ ([0-9:,]+) ([0-9:,]+)", t, re.I)
+        if m:
+            s, d = m.group(1).split(","), m.group(2).split(",")
+            if uid in s and s.index(uid) < len(d) and d[s.index(uid)].isdigit():
+                new_uid = int(d[s.index(uid)])
+            elif len(s) == 1 and d[0].isdigit():
+                new_uid = int(d[0])
+            break
+
+    typ, data = conn.uid("SEARCH", "UID " + uid)
+    left = typ == "OK" and uid in (data[0] or b"").decode().split()
+    log.info("move_message ok method=%s left=%s", method, left)
+    return {"status": "copied" if left else "moved", "from_folder": src_name, "uid": int(uid),
+            "to_folder": dst_name, "new_uid": new_uid, "method": method}
+
+
 # ---------------- MCP ----------------
 class Attachment(BaseModel):
     filename: str = Field(description="File name shown to the recipient, e.g. 'clip.mp4'")
@@ -982,6 +1055,15 @@ async def send_draft(uid: int) -> dict:
     exact draft. Refuses any UID not in Drafts, refuses duplicate sends when the draft's Message-ID is already in Sent
     Messages, fails if SMTP refuses any recipient, and does not automatically delete the draft (reports draft_remains)."""
     return await run(_send_draft, uid)
+
+
+@mcp.tool()
+async def move_message(folder: str, uid: int, to_folder: str) -> dict:
+    """Move ONE message by folder + IMAP UID into another folder, e.g. to file it in Archive or a custom folder, or to
+    put it in Junk or Deleted Messages. Folder names may be readable names, raw names, or the aliases inbox, archive,
+    junk, trash, sent, drafts. Uses IMAP MOVE (or COPY + expunge of that UID only), keeps the read/unread state, never
+    deletes permanently. Returns the new UID in the destination when the server reports it."""
+    return await run(_move_message, folder, uid, to_folder)
 
 
 @mcp.tool()
