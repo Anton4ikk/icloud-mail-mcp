@@ -1,6 +1,6 @@
 # Tool Reference
 
-iCloud Mail MCP exposes 8 tools over Streamable HTTP (`POST /mcp`). Both the Cloudflare Worker and the Python server implement the same tool names, parameters, and response shapes.
+iCloud Mail MCP exposes 9 tools over Streamable HTTP (`POST /mcp`). Both the Cloudflare Worker and the Python server implement the same tool names, parameters, and response shapes.
 
 ---
 
@@ -118,6 +118,24 @@ Save a plain-text draft to the iCloud `Drafts` folder. Sends nothing.
 | `attachments` | Attachment[] | No | `null` | Optional list of `{ filename, content_base64, content_type? }`, up to 20 MB decoded total |
 
 * **Returns:** `{ status: "draft_saved", folder, uid, message_id, subject, to, cc, attachments }`.
+
+---
+
+### `move_message`
+
+Move one message by folder and IMAP UID into another folder. Uses `UID MOVE` when the server supports it, otherwise `UID COPY` followed by `\Deleted` + `UID EXPUNGE` of that UID only.
+
+* Folder names may be readable names, raw IMAP names, or the aliases `inbox`, `archive`, `junk`, `trash`, `sent`, `drafts`.
+* Keeps the message's flags, including read/unread state. Moving to `Deleted Messages` is not a permanent delete.
+* Refuses without changing anything if the UID is not in `folder`, if both folders are the same, if `to_folder` cannot hold messages, or if the server supports neither `MOVE` nor `UIDPLUS`.
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `folder` | string | Yes | Folder the message is in now |
+| `uid` | integer | Yes | IMAP UID of the message in that folder |
+| `to_folder` | string | Yes | Destination folder |
+
+* **Returns:** `{ status: "moved", from_folder, uid, to_folder, new_uid, method }`. `new_uid` is the message's UID in `to_folder`, or `null` if the server did not report it. Use it with `get_message` to read the moved message.
 
 ---
 

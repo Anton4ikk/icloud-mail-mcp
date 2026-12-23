@@ -23,7 +23,7 @@ iCloud Mail MCP is a self-hosted [Model Context Protocol (MCP)](https://modelcon
 
 ## Choose how to run it
 
-Both deployment modes expose the same 8 tools over MCP Streamable HTTP (`POST /mcp`).
+Both deployment modes expose the same 9 tools over MCP Streamable HTTP (`POST /mcp`).
 
 | Mode | Entry point | Runtime | Best for | Setup guide |
 | --- | --- | --- | --- | --- |
@@ -76,7 +76,7 @@ The Python server listens on `http://127.0.0.1:8765/mcp` by default. Put it behi
 
 ---
 
-## What your assistant can do (8 tools)
+## What your assistant can do (9 tools)
 
 | Tool | Access | Description |
 | --- | --- | --- |
@@ -85,6 +85,7 @@ The Python server listens on `http://127.0.0.1:8765/mcp` by default. Put it behi
 | `get_message` | Read-only | Read a single message by folder and UID, returning headers, plain text (HTML converted), links, and attachment metadata |
 | `get_thread` | Read-only | Reconstruct a full conversation across `INBOX`, `Sent Messages`, and the target folder using Message-ID, In-Reply-To, and References |
 | `create_draft` | Write (Drafts) | Save a plain-text draft (with optional reply headers and attachments up to 20 MB) to `Drafts` without sending |
+| `move_message` | Write (folders) | Move one message by folder and UID into another folder such as `Archive`, `Junk`, or `Deleted Messages`; keeps read state and never deletes permanently |
 | `delete_draft` | Write (Drafts) | Permanently delete a single message by UID from `Drafts` only; refuses any UID outside `Drafts` |
 | `send_message` | Write (SMTP + Sent) | Send an email via `smtp.mail.me.com:587` (STARTTLS) and append a copy to `Sent Messages` |
 | `send_draft` | Write (SMTP + Sent) | Send an existing draft from `Drafts` by UID unchanged byte-for-byte (with all attachments) and append a copy to `Sent Messages` |
@@ -107,7 +108,7 @@ See [docs/tools.md](docs/tools.md) for full parameter schemas, defaults, and exa
 * [Installation guide](INSTALL.md): Apple App-Specific Password setup, deployment walkthroughs, and MCP client config
 * [Cloudflare Workers guide](docs/cloudflare-workers.md): Wrangler deployment, secret encryption, rotation, and verification
 * [Local / Linux VPS Python guide](docs/local-python.md): Virtualenv setup, `systemd` service, and Caddy or Nginx reverse proxy
-* [Tool reference](docs/tools.md): Parameters, return shapes, and JSON-RPC examples for all 8 tools
+* [Tool reference](docs/tools.md): Parameters, return shapes, and JSON-RPC examples for all 9 tools
 
 ---
 

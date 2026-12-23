@@ -853,6 +853,62 @@ async function toolDeleteDraft(env, a) {
   });
 }
 
+// ---------------- move ----------------
+function searchHasUid(r, uid) {
+  return r.untagged.some(s => /^\* SEARCH\b/i.test(s[0]) && s[0].slice(8).trim().split(/\s+/).includes(uid));
+}
+function copyUidFrom(lines, uid) {
+  for (const l of lines) {
+    const m = /\[COPYUID \d+ ([0-9:,]+) ([0-9:,]+)\]/i.exec(l);
+    if (!m) continue;
+    const src = m[1].split(","), dst = m[2].split(",");
+    const i = src.indexOf(uid);
+    if (i >= 0 && dst[i] && /^\d+$/.test(dst[i])) return +dst[i];
+    if (src.length === 1 && /^\d+$/.test(dst[0])) return +dst[0];
+  }
+  return null;
+}
+async function toolMoveMessage(env, a) {
+  const uid = String(parseInt(a.uid));
+  if (uid === "NaN" || +uid < 1) throw new MailError("uid must be a positive integer");
+  return withImap(env, async conn => {
+    const folders = await listFolders(conn);
+    const srcRaw = await resolveFolder(conn, a.folder, folders);
+    const dstRaw = await resolveFolder(conn, a.to_folder, folders);
+    const srcName = mutf7Decode(srcRaw), dstName = mutf7Decode(dstRaw);
+    if (srcRaw === dstRaw) throw new MailError("Message is already in '" + dstName + "'; nothing moved");
+    const dst = folders.find(f => f.raw === dstRaw);
+    if (!dst) throw new MailError("Folder not found: '" + a.to_folder + "'. Use list_folders to see names.");
+    if (!dst.selectable) throw new MailError("'" + dstName + "' cannot hold messages; nothing moved");
+
+    await selectFolder(conn, srcRaw, false);
+    if (!searchHasUid(await conn.cmd(["UID SEARCH UID " + uid]), uid))
+      throw new MailError("Message UID " + uid + " not found in '" + srcName + "'; nothing moved");
+
+    const caps = (await conn.cmd(["CAPABILITY"])).untagged.map(s => s[0]).join(" ").toUpperCase().split(/\s+/);
+    let method, r;
+    if (caps.includes("MOVE")) {
+      r = await conn.cmd(["UID MOVE " + uid + " " + q(dstRaw)]);
+      if (!r.ok) throw new MailError("UID MOVE to '" + dstName + "' failed: " + r.status);
+      method = "UID MOVE";
+    } else if (caps.includes("UIDPLUS")) {
+      r = await conn.cmd(["UID COPY " + uid + " " + q(dstRaw)]);
+      if (!r.ok) throw new MailError("UID COPY to '" + dstName + "' failed: " + r.status);
+      const st = await conn.cmd(["UID STORE " + uid + " +FLAGS.SILENT (\\Deleted)"]);
+      if (!st.ok) throw new MailError("Copied to '" + dstName + "' but could not flag UID " + uid + " in '" + srcName + "': " + st.status + "; the message is now in both folders");
+      const ex = await conn.cmd(["UID EXPUNGE " + uid]);
+      if (!ex.ok) throw new MailError("Copied to '" + dstName + "' but UID EXPUNGE failed: " + ex.status + "; the message is flagged deleted in '" + srcName + "'");
+      method = "UID COPY + UID EXPUNGE";
+    } else {
+      throw new MailError("Server supports neither MOVE nor UIDPLUS; refusing to move without a way to remove only this message");
+    }
+
+    const newUid = copyUidFrom([...r.untagged.map(s => String(s[0])), r.status], uid);
+    const left = searchHasUid(await conn.cmd(["UID SEARCH UID " + uid]), uid);
+    return { status: left ? "copied" : "moved", from_folder: srcName, uid: +uid, to_folder: dstName, new_uid: newUid, method };
+  });
+}
+
 // ---------------- MCP ----------------
 const S = (type, description, extra = {}) => ({ type, ...(description ? { description } : {}), ...extra });
 const optStr = d => ({ anyOf: [{ type: "string" }, { type: "null" }], default: null, ...(d ? { description: d } : {}) });
@@ -867,6 +923,7 @@ const TOOLS = [
   { name: "create_draft", description: "Save a draft (plain text) into Drafts; nothing is sent. For a reply pass in_reply_to_folder + in_reply_to_uid to set In-Reply-To/References (empty subject => 'Re: <original>'). attachments = optional list of {filename, content_base64, content_type?}; up to 20 MB decoded in total.", inputSchema: { type: "object", properties: MAIL_PROPS, required: ["to", "subject", "body"] }, run: toolCreateDraft },
   { name: "send_message", description: "Send an email from the configured iCloud Mail account via iCloud SMTP, then save a copy to Sent Messages (returns sent_copy_uid). Only call this after the user has explicitly approved the exact recipients, subject, body text, and attachments. If not explicitly approved, use create_draft instead. For replies pass in_reply_to_folder + in_reply_to_uid. attachments = optional list of {filename, content_base64, content_type?}; up to 20 MB decoded in total.", inputSchema: { type: "object", properties: MAIL_PROPS, required: ["to", "subject", "body"] }, run: toolSend },
   { name: "send_draft", description: "Send an existing draft from the Drafts folder by IMAP UID exactly as stored (preserving subject, body, headers, and all attachments byte-for-byte) via iCloud SMTP to the recipients in its To, Cc, and Bcc headers, then save a copy to Sent Messages (returns sent_copy_uid). Only call this after the user has explicitly approved sending that exact draft. Refuses any UID not in Drafts, refuses duplicate sends when the draft's Message-ID is already in Sent Messages, fails if SMTP refuses any recipient, and does not automatically delete the draft (reports draft_remains).", inputSchema: { type: "object", properties: { uid: S("integer", "IMAP UID of the saved draft in the Drafts folder") }, required: ["uid"] }, run: toolSendDraft },
+  { name: "move_message", description: "Move ONE message by folder + IMAP UID into another folder, e.g. to file it in Archive or a custom folder, or to put it in Junk or Deleted Messages. Folder names may be readable names, raw names, or the aliases inbox, archive, junk, trash, sent, drafts. Uses IMAP MOVE (or COPY + expunge of that UID only), keeps the read/unread state, never deletes permanently. Returns the new UID in the destination when the server reports it.", inputSchema: { type: "object", properties: { folder: S("string", "Folder the message is in now"), uid: S("integer", "IMAP UID of the message in that folder"), to_folder: S("string", "Destination folder") }, required: ["folder", "uid", "to_folder"] }, run: toolMoveMessage },
   { name: "delete_draft", description: "Permanently delete ONE message from the Drafts folder by UID (flag \\Deleted + UID EXPUNGE of that UID only). Refuses if the UID is not in Drafts. Cannot touch any other folder.", inputSchema: { type: "object", properties: { uid: S("integer") }, required: ["uid"] }, run: toolDeleteDraft },
 ];
 const INSTRUCTIONS = "iCloud Mail MCP server. Reads never mark messages as read. Never call send_message or send_draft unless the user explicitly approved the exact final text, attachments, and recipients.";
@@ -880,7 +937,7 @@ async function handleRpc(m, env) {
   switch (m.method) {
     case "initialize": {
       const pv = m.params && m.params.protocolVersion;
-      return ok({ protocolVersion: VERSIONS.includes(pv) ? pv : VERSIONS[0], capabilities: { tools: { listChanged: false } }, serverInfo: { name: "icloud-mail", version: "1.0.0" }, instructions: INSTRUCTIONS });
+      return ok({ protocolVersion: VERSIONS.includes(pv) ? pv : VERSIONS[0], capabilities: { tools: { listChanged: false } }, serverInfo: { name: "icloud-mail", version: "1.1.0" }, instructions: INSTRUCTIONS });
     }
     case "ping": return ok({});
     case "tools/list": return ok({ tools: TOOLS.map(({ run, ...t }) => t) });

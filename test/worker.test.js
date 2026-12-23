@@ -105,7 +105,7 @@ test("parseSegs and walkBS parse IMAP FETCH BODYSTRUCTURE", () => {
   assert.equal(out.attachments[0].filename, "doc.pdf");
 });
 
-test("handleRpc serves initialize, ping, and all 8 tools", async () => {
+test("handleRpc serves initialize, ping, and all 9 tools", async () => {
   const init = await mod.handleRpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }, {});
   assert.equal(init.result.serverInfo.name, "icloud-mail");
   assert.equal(init.result.protocolVersion, "2025-06-18");
@@ -123,6 +123,7 @@ test("handleRpc serves initialize, ping, and all 8 tools", async () => {
     "create_draft",
     "send_message",
     "send_draft",
+    "move_message",
     "delete_draft",
   ]);
 
@@ -169,7 +170,7 @@ test("fetch enforces fail-closed Bearer auth and HTTP routing", async () => {
   );
   assert.equal(rOk.status, 200);
   const body = await rOk.json();
-  assert.equal(body.result.tools.length, 8);
+  assert.equal(body.result.tools.length, 9);
 });
 
 test("encrypt-password.mjs output decrypts with Worker getPw", async () => {
@@ -540,4 +541,121 @@ test("send_draft reports failure when SMTP DATA fails and does not save Sent cop
   } finally {
     delete globalThis.__testConnect;
   }
+});
+
+
+function makeMoveMock({ caps = "MOVE UIDPLUS", folders = { INBOX: ["7", "8"], Archive: [], Junk: [] } } = {}) {
+  const store = new Map(Object.entries(folders).map(([k, v]) => [k, new Map(v.map(u => [u, { deleted: false }]))]));
+  const commands = [];
+  let nextUid = 500;
+  const socket = () => createMockSocket((push) => {
+    push("* OK iCloud IMAP mock ready\r\n");
+    let buf = "";
+    let selected = null;
+    return {
+      onData(chunk) {
+        buf += new TextDecoder().decode(chunk);
+        let idx;
+        while ((idx = buf.indexOf("\r\n")) >= 0) {
+          const line = buf.slice(0, idx); buf = buf.slice(idx + 2);
+          if (!line) continue;
+          const sp = line.indexOf(" "); const tag = line.slice(0, sp); const cmd = line.slice(sp + 1);
+          commands.push(cmd);
+          const box = () => store.get(selected);
+          if (/^LOGIN /i.test(cmd)) push(tag + " OK LOGIN completed\r\n");
+          else if (/^LOGOUT$/i.test(cmd)) push("* BYE\r\n" + tag + " OK LOGOUT\r\n");
+          else if (/^LIST /i.test(cmd)) {
+            push('* LIST (\\HasNoChildren) "/" "INBOX"\r\n');
+            push('* LIST (\\HasNoChildren \\Archive) "/" "Archive"\r\n');
+            push('* LIST (\\HasNoChildren \\Junk) "/" "Junk"\r\n');
+            push('* LIST (\\Noselect \\HasChildren) "/" "Projects"\r\n');
+            push(tag + " OK LIST completed\r\n");
+          } else if (/^(EXAMINE|SELECT) /i.test(cmd)) {
+            selected = /"([^"]+)"/.exec(cmd)[1];
+            push(tag + " OK [READ-WRITE] completed\r\n");
+          } else if (/^CAPABILITY$/i.test(cmd)) {
+            push("* CAPABILITY IMAP4rev1 " + caps + "\r\n" + tag + " OK CAPABILITY completed\r\n");
+          } else if (/^UID SEARCH UID /i.test(cmd)) {
+            const uid = cmd.split(/\s+/).pop();
+            push("* SEARCH" + (box().has(uid) ? " " + uid : "") + "\r\n" + tag + " OK SEARCH completed\r\n");
+          } else if (/^UID (MOVE|COPY) /i.test(cmd)) {
+            const [, op, uid, dst] = /^UID (MOVE|COPY) (\d+) "([^"]+)"/i.exec(cmd);
+            const newUid = String(++nextUid);
+            store.get(dst).set(newUid, { deleted: false });
+            if (op.toUpperCase() === "MOVE") {
+              box().delete(uid);
+              push("* OK [COPYUID 77 " + uid + " " + newUid + "] Moved\r\n* 1 EXPUNGE\r\n" + tag + " OK MOVE completed\r\n");
+            } else {
+              push(tag + " OK [COPYUID 77 " + uid + " " + newUid + "] COPY completed\r\n");
+            }
+          } else if (/^UID STORE (\d+) \+FLAGS\.SILENT \(\\Deleted\)$/i.test(cmd)) {
+            box().get(cmd.split(" ")[2]).deleted = true;
+            push(tag + " OK STORE completed\r\n");
+          } else if (/^UID EXPUNGE /i.test(cmd)) {
+            const uid = cmd.split(/\s+/).pop();
+            if (box().get(uid)?.deleted) { box().delete(uid); push("* 1 EXPUNGE\r\n"); }
+            push(tag + " OK EXPUNGE completed\r\n");
+          } else push(tag + " BAD Unknown command\r\n");
+        }
+      },
+    };
+  });
+  return { store, commands, socket };
+}
+
+async function callMove(mock, args) {
+  globalThis.__testConnect = () => mock.socket();
+  try {
+    const env = { ICLOUD_EMAIL: "sender@icloud.com", ICLOUD_APP_PASSWORD: "pw" };
+    return (await mod.handleRpc({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "move_message", arguments: args } }, env)).result;
+  } finally {
+    delete globalThis.__testConnect;
+  }
+}
+
+test("move_message moves one message with UID MOVE and reports its new UID", async () => {
+  const mock = makeMoveMock();
+  const res = await callMove(mock, { folder: "INBOX", uid: 7, to_folder: "archive" });
+  assert.equal(res.isError, false, res.content[0].text);
+  assert.deepEqual(res.structuredContent, {
+    status: "moved", from_folder: "INBOX", uid: 7, to_folder: "Archive", new_uid: 501, method: "UID MOVE",
+  });
+  assert.deepEqual([...mock.store.get("INBOX").keys()], ["8"]);
+  assert.deepEqual([...mock.store.get("Archive").keys()], ["501"]);
+  assert.ok(mock.commands.includes('UID MOVE 7 "Archive"'));
+  assert.ok(!mock.commands.some(c => /^EXPUNGE$/i.test(c)), "never a folder-wide EXPUNGE");
+});
+
+test("move_message falls back to UID COPY + UID EXPUNGE of that UID only", async () => {
+  const mock = makeMoveMock({ caps: "UIDPLUS", folders: { INBOX: ["7", "8"], Archive: [], Junk: [] } });
+  mock.store.get("INBOX").get("8").deleted = true; // someone else's pending delete must survive
+  const res = await callMove(mock, { folder: "INBOX", uid: 7, to_folder: "Junk" });
+  assert.equal(res.isError, false, res.content[0].text);
+  assert.equal(res.structuredContent.status, "moved");
+  assert.equal(res.structuredContent.method, "UID COPY + UID EXPUNGE");
+  assert.equal(res.structuredContent.new_uid, 501);
+  assert.deepEqual([...mock.store.get("INBOX").keys()], ["8"]);
+  assert.deepEqual([...mock.store.get("Junk").keys()], ["501"]);
+  assert.ok(mock.commands.includes("UID EXPUNGE 7"));
+});
+
+test("move_message refuses unsafe or impossible moves without touching mail", async () => {
+  const cases = [
+    [{}, { folder: "INBOX", uid: 99, to_folder: "Archive" }, /not found in 'INBOX'/],
+    [{}, { folder: "INBOX", uid: 7, to_folder: "inbox" }, /already in 'INBOX'/],
+    [{}, { folder: "INBOX", uid: 7, to_folder: "Projects" }, /cannot hold messages/],
+    [{}, { folder: "INBOX", uid: 7, to_folder: "Nowhere" }, /Folder not found/],
+    [{}, { folder: "INBOX", uid: 0, to_folder: "Archive" }, /positive integer/],
+    [{ caps: "" }, { folder: "INBOX", uid: 7, to_folder: "Archive" }, /neither MOVE nor UIDPLUS/],
+  ];
+  for (const [opts, args, msg] of cases) {
+    const mock = makeMoveMock(opts);
+    const res = await callMove(mock, args);
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.match(res.content[0].text, msg);
+    assert.deepEqual([...mock.store.get("INBOX").keys()], ["7", "8"], JSON.stringify(args));
+    assert.ok(!mock.commands.some(c => /^UID (MOVE|COPY|STORE|EXPUNGE)/i.test(c)), JSON.stringify(args));
+  }
+  const missing = await mod.handleRpc({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "move_message", arguments: { folder: "INBOX", uid: 7 } } }, {});
+  assert.match(missing.result.content[0].text, /missing required argument 'to_folder'/);
 });
